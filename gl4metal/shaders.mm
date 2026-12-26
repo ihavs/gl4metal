@@ -10,7 +10,7 @@
 #include <utility>
 
 GLuint glCreateShader(GLenum type) {
-	const bool meshStage = type == GL_TASK_SHADER_EXT || type == GL_MESH_SHADER_EXT;
+	const bool meshStage = type == GL_TASK_SHADER_EXT || type == GL_MESH_SHADER_EXT || type == GL_GEOMETRY_SHADER;
 	if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER && type != GL_COMPUTE_SHADER && !meshStage) {
 		gl4metalSetError(GL_INVALID_ENUM);
 		GL4METAL_LOG("glCreateShader: unsupported shader type 0x%X", type);
@@ -18,7 +18,7 @@ GLuint glCreateShader(GLenum type) {
 	}
 	if (meshStage && !gl4metalSupportsMeshShaders()) {
 		gl4metalSetError(GL_INVALID_ENUM);
-		GL4METAL_LOG("glCreateShader: mesh/task stages require Metal mesh shading support (Apple7 or newer)");
+		GL4METAL_LOG("glCreateShader: mesh/task/geometry stages require Metal mesh shading support (Apple7 or newer)");
 		return 0;
 	}
 	try {
@@ -175,7 +175,8 @@ void glCompileShader(GLuint shader) {
 	if (dump && dump[0] == '1') {
 		const char *stageName = shaderObject.type == GL_VERTEX_SHADER ? "vertex" :
 			(shaderObject.type == GL_FRAGMENT_SHADER ? "fragment" : (shaderObject.type == GL_COMPUTE_SHADER ? "compute" :
-			(shaderObject.type == GL_TASK_SHADER_EXT ? "task" : "mesh")));
+			(shaderObject.type == GL_TASK_SHADER_EXT ? "task" :
+			(shaderObject.type == GL_GEOMETRY_SHADER ? "geometry" : "mesh"))));
 		GL4METAL_LOG("---- %s shader %u ----\n%s\n---- end shader %u ----", stageName,
 			shader, shaderObject.source ? shaderObject.source->c_str() : "", shader);
 	}

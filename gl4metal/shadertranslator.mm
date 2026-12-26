@@ -402,8 +402,10 @@ void setupShader(glslang::TShader &shader, EShLanguage stage, const char *const 
 	// and in/out without layout(location) are accepted and numbered by mapIO().
 	shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 100);
 	shader.setEnvInputVulkanRulesRelaxed();
-	shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
-	shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+	// GL_EXT_mesh_shader is rejected below SPIR-V 1.4.
+	const bool meshStage = stage == EShLangTask || stage == EShLangMesh;
+	shader.setEnvClient(glslang::EShClientVulkan, meshStage ? glslang::EShTargetVulkan_1_2 : glslang::EShTargetVulkan_1_0);
+	shader.setEnvTarget(glslang::EShTargetSpv, meshStage ? glslang::EShTargetSpv_1_4 : glslang::EShTargetSpv_1_0);
 	shader.setAutoMapLocations(true);
 	shader.setAutoMapBindings(true);
 }
@@ -1994,25 +1996,39 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		// the remaining per-stage Metal buffer namespace, while GL binding points remain
 		// an independent namespace. Allocate SSBOs first, then UBOs, densely per stage.
 		uint32_t nextStageBufferSlot = stage == VS ? 16u : 0u;
+		const uint32_t stageBufferSlotLimit = stage == MS && out.geometry_emulation
+			? GS_FIRST_RESERVED_SLOT : GL4METAL_BUFFER_SIZE_BUFFER_INDEX;
 		auto allocateStageBufferSlot = [&]() -> uint32_t {
 			if (stage == FS && nextStageBufferSlot == GL4METAL_FRAGCOORD_BUFFER_INDEX) ++nextStageBufferSlot;
-			if (nextStageBufferSlot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX) return UINT32_MAX;
+			if (nextStageBufferSlot >= stageBufferSlotLimit) return UINT32_MAX;
 			return nextStageBufferSlot++;
 		};
 		for (const spirv_cross::Resource &resource : resources.storage_buffers) {
-			const uint32_t metalSlot = allocateStageBufferSlot();
-			if (metalSlot == UINT32_MAX) {
-				out.log += std::string(stageLabel(stage)) +
-					" stage exhausts Metal buffer slots while mapping shader storage blocks\n";
-				return false;
-			}
 			const std::string blockName = msl.get_name(resource.base_type_id).empty()
 				? resource.name : msl.get_name(resource.base_type_id);
 			auto originalBinding = originalStorageBindings.find(resource.id);
 			const uint32_t glBindingPoint = originalBinding == originalStorageBindings.end() ? 0u : originalBinding->second;
+			// Internal buffers of the geometry emulation: binding 64+n lives in fixed Metal
+			// slot 11+n and is bound by the draw path, so it is not GL-visible reflection.
+			if (stage == MS && out.geometry_emulation && glBindingPoint >= 64u) {
+				spirv_cross::MSLResourceBinding internal;
+				internal.stage = model;
+				internal.desc_set = msl.get_decoration(resource.id, spv::DecorationDescriptorSet);
+				internal.binding = msl.get_decoration(resource.id, spv::DecorationBinding);
+				internal.msl_buffer = GS_FIRST_RESERVED_SLOT + (glBindingPoint - 64u);
+				msl.add_msl_resource_binding(internal);
+				continue;
+			}
 			if (glBindingPoint >= GL4METAL_MAX_SHADER_STORAGE_BUFFER_BINDINGS) {
 				out.log += "shader storage block '" + blockName + "' uses binding point " +
 					std::to_string(glBindingPoint) + ", exceeding GL4Metal's SSBO binding-point limit\n";
+				return false;
+			}
+
+			const uint32_t metalSlot = allocateStageBufferSlot();
+			if (metalSlot == UINT32_MAX) {
+				out.log += std::string(stageLabel(stage)) +
+					" stage exhausts Metal buffer slots while mapping shader storage blocks\n";
 				return false;
 			}
 
@@ -2090,7 +2106,7 @@ bool compileStage(std::vector<unsigned int> spirv, spv::ExecutionModel model, in
 		auto allocateUniformBlockBufferSlot = [&]() -> uint32_t {
 			if (stage == FS && nextUniformBlockBufferSlot == GL4METAL_FRAGCOORD_BUFFER_INDEX)
 				++nextUniformBlockBufferSlot;
-			if (nextUniformBlockBufferSlot >= GL4METAL_BUFFER_SIZE_BUFFER_INDEX) return UINT32_MAX;
+			if (nextUniformBlockBufferSlot >= stageBufferSlotLimit) return UINT32_MAX;
 			return nextUniformBlockBufferSlot++;
 		};
 		for (const spirv_cross::Resource &r : resources.uniform_buffers) {
@@ -2807,6 +2823,7 @@ struct CompiledShaderStage {
 static bool shaderLanguageForGLType(uint32_t shaderType, EShLanguage &language, int &defaultVersion) {
 	switch (shaderType) {
 		case GL_VERTEX_SHADER: language = EShLangVertex; defaultVersion = 410; return true;
+		case GL_GEOMETRY_SHADER: language = EShLangGeometry; defaultVersion = 410; return true;
 		case GL_FRAGMENT_SHADER: language = EShLangFragment; defaultVersion = 410; return true;
 		case GL_COMPUTE_SHADER: language = EShLangCompute; defaultVersion = 430; return true;
 		case GL_TASK_SHADER_EXT: language = EShLangTask; defaultVersion = 460; return true;
@@ -3326,9 +3343,10 @@ bool translateMeshProgram(const std::shared_ptr<CompiledShaderStage> &taskStage,
 	const std::shared_ptr<CompiledShaderStage> &meshStage,
 	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
 	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
-	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices) {
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices, bool geometryEmulation) {
 	std::lock_guard<std::mutex> compilerLock(glslangMutex());
 	out = TranslatedProgram();
+	out.geometry_emulation = geometryEmulation;
 	if (!gl4metalSupportsMeshShaders()) {
 		out.log = "GL_EXT_mesh_shader is unavailable on this Metal device (requires Apple7 mesh shading support)\n";
 		return false;
@@ -3445,6 +3463,44 @@ bool translateMeshProgram(const std::shared_ptr<CompiledShaderStage> &taskStage,
 	applySourceUniformTypes(out, taskAndMeshSource,
 		fragmentStage ? fragmentStage->original_source : std::string());
 	return true;
+}
+
+bool translateGeometryProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
+	const std::shared_ptr<CompiledShaderStage> &geometryStage,
+	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices, GeometryShaderInfo &info) {
+	out = TranslatedProgram();
+	if (!vertexStage || !geometryStage || !fragmentStage) {
+		out.log = "a geometry program requires compiled vertex, geometry and fragment stages\n";
+		return false;
+	}
+	std::string meshSource, fragmentSource, error;
+	{
+		// Released before compileShaderStage/translateMeshProgram, which lock it themselves.
+		std::lock_guard<std::mutex> compilerLock(glslangMutex());
+		if (!initGlslang()) {
+			out.log = "glslang initialization failed\n";
+			return false;
+		}
+		if (!buildGeometryEmulation(vertexStage->translated_source, geometryStage->translated_source,
+			fragmentStage->translated_source, meshSource, fragmentSource, info, error)) {
+			out.log = error + "\n";
+			return false;
+		}
+	}
+	std::string diagnostics;
+	const auto mesh = compileShaderStage(GL_MESH_SHADER_EXT, meshSource, diagnostics);
+	if (!mesh) {
+		out.log = "generated mesh shader did not compile:\n" + diagnostics + meshSource;
+		return false;
+	}
+	const auto fragment = compileShaderStage(GL_FRAGMENT_SHADER, fragmentSource, diagnostics);
+	if (!fragment) {
+		out.log = "generated fragment shader did not compile:\n" + diagnostics + fragmentSource;
+		return false;
+	}
+	return translateMeshProgram(nullptr, mesh, fragment, out, fragDataBindings, fragDataBindingIndices, true);
 }
 
 bool translateComputeProgram(const std::shared_ptr<CompiledShaderStage> &computeStage, TranslatedProgram &out) {

@@ -10,6 +10,7 @@
 #include <unordered_map>
 
 #include "config.h"
+#include "geometry.h"
 
 struct TranslatedUniform {
 	enum Kind { Float, Int, UInt, Bool, Sampler };
@@ -96,6 +97,7 @@ struct TranslatedProgram {
 	bool uses_gl_frag_coord = false; // fragment MSL entry point includes the dynamic render-target coordinate parameters
 	bool needs_buffer_size_buffer[5] = {false, false, false, false, false}; // SPIRV-Cross OpArrayLength helper, bound at MSL buffer 29
 	std::string log;
+	bool geometry_emulation = false;
 };
 
 // Opaque parsed GLSL stage. The object owns its source storage and glslang intermediate.
@@ -119,7 +121,14 @@ bool translateMeshProgram(const std::shared_ptr<CompiledShaderStage> &taskStage,
 	const std::shared_ptr<CompiledShaderStage> &meshStage,
 	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
 	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
-	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices);
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices,
+	bool geometryEmulation = false);
+// Vertex + geometry + fragment, translated to a Metal mesh pipeline.
+bool translateGeometryProgram(const std::shared_ptr<CompiledShaderStage> &vertexStage,
+	const std::shared_ptr<CompiledShaderStage> &geometryStage,
+	const std::shared_ptr<CompiledShaderStage> &fragmentStage, TranslatedProgram &out,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindings,
+	const std::unordered_map<std::string, uint32_t> &fragDataBindingIndices, GeometryShaderInfo &info);
 bool translateComputeProgram(const std::shared_ptr<CompiledShaderStage> &computeStage, TranslatedProgram &out);
 
 // Compact nested threadgroup float3 arrays to packed_float3 where the MSL

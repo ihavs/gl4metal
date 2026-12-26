@@ -95,6 +95,7 @@ static void clearProgramExecutable(ProgramObject &program) {
 	program.mesh_primitives_out = 0;
 	program.mesh_output_type = 0;
 	program.is_mesh = false;
+	program.is_geometry = false;
 	program.compute_pipeline = nil;
 	program.compute_workgroup_size[0] = program.compute_workgroup_size[1] = program.compute_workgroup_size[2] = 1;
 	program.is_compute = false;
@@ -971,13 +972,19 @@ static bool linkComputeProgram(GLuint programName, ProgramObject &program, const
 
 
 static bool linkMeshProgram(GLuint programName, ProgramObject &program,
-	const ShaderObject *taskShader, const ShaderObject &meshShader, const ShaderObject *fragmentShader) {
+	const ShaderObject *taskShader, const ShaderObject *meshShader, const ShaderObject *fragmentShader,
+	const ShaderObject *vertexShader = nullptr, const ShaderObject *geometryShader = nullptr) {
 	try {
 	TranslatedProgram translated;
 	try {
-		if (!translateMeshProgram(taskShader ? taskShader->compiled_stage : nullptr,
-			meshShader.compiled_stage, fragmentShader ? fragmentShader->compiled_stage : nullptr,
-			translated, program.frag_data_bindings, program.frag_data_binding_indices)) {
+		const bool ok = geometryShader
+			? translateGeometryProgram(vertexShader->compiled_stage, geometryShader->compiled_stage,
+				fragmentShader->compiled_stage, translated, program.frag_data_bindings,
+				program.frag_data_binding_indices, program.geometry)
+			: translateMeshProgram(taskShader ? taskShader->compiled_stage : nullptr,
+				meshShader->compiled_stage, fragmentShader ? fragmentShader->compiled_stage : nullptr,
+				translated, program.frag_data_bindings, program.frag_data_binding_indices);
+		if (!ok) {
 			program.info_log = translated.log;
 			GL4METAL_LOG("glLinkProgram(%u): mesh translation failed:\n%s", programName, translated.log.c_str());
 			return false;
@@ -1118,8 +1125,45 @@ static bool linkMeshProgram(GLuint programName, ProgramObject &program,
 	program.mesh_workgroup_size[1] = translated.workgroup_size[4][1];
 	program.mesh_workgroup_size[2] = translated.workgroup_size[4][2];
 	program.uses_gl_frag_coord = translated.uses_gl_frag_coord;
+	if (geometryShader) {
+		// Same precedence as classic programs: layout(location), glBindAttribLocation, first free.
+		bool used[16] = {};
+		std::vector<GLint> indices;
+		for (const GeometryAttrib &a : program.geometry.attribs) {
+			GLint index = a.location;
+			if (index < 0) {
+				const auto bound = program.attrib_bindings.find(a.name);
+				if (bound != program.attrib_bindings.end()) index = (GLint)bound->second;
+			}
+			if (index >= 16) {
+				program.info_log = "vertex attribute location exceeds GL_MAX_VERTEX_ATTRIBS for '" + a.name + "'\n";
+				return false;
+			}
+			if (index >= 0) used[index] = true;
+			indices.push_back(index);
+		}
+		for (size_t i = 0; i < program.geometry.attribs.size(); ++i) {
+			const GeometryAttrib &a = program.geometry.attribs[i];
+			if (indices[i] < 0) {
+				int slot = 0;
+				while (slot < 16 && used[slot]) ++slot;
+				if (slot == 16) { program.info_log = "too many active vertex attributes\n"; return false; }
+				used[slot] = true;
+				indices[i] = slot;
+			}
+			ProgramAttrib pa;
+			pa.name = a.name;
+			pa.gl_index = indices[i];
+			pa.msl_location = 0; // fetched from buffers by the mesh shader
+			pa.vecsize = a.vecsize;
+			pa.is_integer = a.isInteger;
+			pa.is_unsigned = a.isUnsigned;
+			program.attribs.push_back(pa);
+		}
+	}
 	program.is_compute = false;
 	program.is_mesh = true;
+	program.is_geometry = geometryShader != nullptr;
 	program.has_executable = true;
 	program.linked = GL_TRUE;
 	return true;
@@ -1754,6 +1798,7 @@ void glLinkProgram(GLuint program) {
 	p.compute_workgroup_size[0] = p.compute_workgroup_size[1] = p.compute_workgroup_size[2] = 1;
 	p.is_compute = false;
 	p.is_mesh = false;
+	p.is_geometry = false;
 	for (int stage = 0; stage < 5; ++stage) p.needs_buffer_size_buffer[stage] = false;
 	p.validated = GL_FALSE;
 	p.storage_buffers.clear();
@@ -1785,6 +1830,8 @@ void glLinkProgram(GLuint program) {
 	const ShaderObject *cs = nullptr;
 	const ShaderObject *task = nullptr;
 	const ShaderObject *mesh = nullptr;
+	const ShaderObject *gs = nullptr;
+	unsigned geometryShaderCount = 0;
 	unsigned vertexShaderCount = 0;
 	unsigned fragmentShaderCount = 0;
 	unsigned computeShaderCount = 0;
@@ -1805,6 +1852,10 @@ void glLinkProgram(GLuint program) {
 			case GL_VERTEX_SHADER:
 				vs = &attachedShader;
 				++vertexShaderCount;
+				break;
+			case GL_GEOMETRY_SHADER:
+				gs = &attachedShader;
+				++geometryShaderCount;
 				break;
 			case GL_FRAGMENT_SHADER:
 				fs = &attachedShader;
@@ -1828,7 +1879,7 @@ void glLinkProgram(GLuint program) {
 		}
 	}
 	if (computeShaderCount != 0) {
-		if (computeShaderCount != 1 || vertexShaderCount != 0 || fragmentShaderCount != 0) {
+		if (computeShaderCount != 1 || geometryShaderCount != 0 || vertexShaderCount != 0 || fragmentShaderCount != 0) {
 			p.info_log = "a compute program must contain exactly one compute shader and no graphics stages\n";
 			return;
 		}
@@ -1836,15 +1887,24 @@ void glLinkProgram(GLuint program) {
 		return;
 	}
 	if (taskShaderCount != 0 || meshShaderCount != 0) {
-		if (meshShaderCount != 1 || taskShaderCount > 1 || vertexShaderCount != 0 || computeShaderCount != 0 || fragmentShaderCount > 1 || !mesh) {
+		if (meshShaderCount != 1 || taskShaderCount > 1 || geometryShaderCount != 0 || vertexShaderCount != 0 || computeShaderCount != 0 || fragmentShaderCount > 1 || !mesh) {
 			p.info_log = "a mesh program requires exactly one mesh shader, at most one task shader and fragment shader, and no vertex/compute shader\n";
 			return;
 		}
-		if (linkMeshProgram(program, p, task, *mesh, fs)) relinkGuard.commit();
+		if (linkMeshProgram(program, p, task, mesh, fs)) relinkGuard.commit();
 		return;
 	}
 	if (vertexShaderCount != 1 || fragmentShaderCount != 1 || !vs || !fs) {
 		p.info_log = "a graphics program must contain exactly one vertex shader and one fragment shader\n";
+		return;
+	}
+
+	if (geometryShaderCount != 0) {
+		if (geometryShaderCount != 1 || vertexShaderCount != 1 || fragmentShaderCount != 1) {
+			p.info_log = "a geometry program needs exactly one vertex, one geometry and one fragment shader\n";
+			return;
+		}
+		if (linkMeshProgram(program, p, nullptr, nullptr, fs, vs, gs)) relinkGuard.commit();
 		return;
 	}
 
@@ -2167,8 +2227,17 @@ void glGetProgramiv(GLuint program, GLenum pname, GLint *params) {
 				params[0] = params[1] = params[2] = 0;
 			}
 			break;
+		case GL_GEOMETRY_VERTICES_OUT:
+		case GL_GEOMETRY_INPUT_TYPE:
+		case GL_GEOMETRY_OUTPUT_TYPE:
+		case GL_GEOMETRY_SHADER_INVOCATIONS:
+			if (!p->linked || !p->is_geometry) { gl4metalSetError(GL_INVALID_OPERATION); *params = 0; break; }
+			*params = (GLint)(pname == GL_GEOMETRY_VERTICES_OUT ? p->geometry.verticesOut
+				: pname == GL_GEOMETRY_INPUT_TYPE ? p->geometry.inputType
+				: pname == GL_GEOMETRY_OUTPUT_TYPE ? p->geometry.outputType : p->geometry.invocations);
+			break;
 		case GL_MESH_WORK_GROUP_SIZE_EXT:
-			if (p->is_mesh) {
+			if (p->is_mesh && !p->is_geometry) {
 				params[0] = (GLint)p->mesh_workgroup_size[0];
 				params[1] = (GLint)p->mesh_workgroup_size[1];
 				params[2] = (GLint)p->mesh_workgroup_size[2];

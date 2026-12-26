@@ -204,6 +204,8 @@ struct ProgramObject {
 	uint64_t mesh_stage_cache_id = 0;
 	bool is_compute = false;
 	bool is_mesh = false;
+	bool is_geometry = false;
+	GeometryShaderInfo geometry;
 	bool uses_gl_frag_coord = false; // fragment MSL needs the per-render-pass coordinate parameters
 
 	// Large default-uniform blocks use a per-command-buffer arena slice while

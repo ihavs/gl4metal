@@ -1491,10 +1491,10 @@ static id<MTLRenderPipelineState> meshPipelineFor(GLuint programId, ProgramObjec
 		GL4METAL_LOG("%s: mesh pipeline requested without a supported Metal mesh function", caller);
 		return nil;
 	}
-	// Mesh MSL currently uses the Metal position convention emitted by SPIRV-Cross.
-	// Until a mesh-output-aware Y-flip specialization is generated, reject flipped
-	// render targets instead of silently placing every mesh upside-down.
-	if (ctx.pass_flipped) {
+	
+
+
+	if (ctx.pass_flipped && !p.is_geometry) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("%s: GL_EXT_mesh_shader on vertically flipped render targets is not supported by this MSL specialization", caller);
 		return nil;
@@ -1510,7 +1510,7 @@ static id<MTLRenderPipelineState> meshPipelineFor(GLuint programId, ProgramObjec
 	put(p.task_stage_cache_id);
 	put(p.mesh_stage_cache_id);
 	put(p.fragment_stage_cache_id);
-	put(0); // mesh Y-flip specialization (not generated yet)
+	put(0);
 	for (int i = 0; i < GL4METAL_MAX_COLOR_ATTACHMENTS; ++i) put((uint64_t)ctx.pass_color_format[i]);
 	put((uint64_t)ctx.pass_depth_format);
 	put((uint64_t)ctx.pass_stencil_format);
@@ -2114,7 +2114,8 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 		return;
 	}
 	ProgramObject &p = pit->second;
-	if (p.is_compute || (dc.mesh_dispatch != p.is_mesh)) {
+	const bool geometry = p.is_geometry;
+	if (p.is_compute || (dc.mesh_dispatch != (p.is_mesh && !geometry))) {
 		gl4metalSetError(GL_INVALID_OPERATION);
 		GL4METAL_LOG("%s: draw command does not match the linked program execution model (mesh=%d programMesh=%d compute=%d)",
 			caller, dc.mesh_dispatch ? 1 : 0, p.is_mesh ? 1 : 0, p.is_compute ? 1 : 0);
@@ -2129,7 +2130,10 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 	MTLPrimitiveType prim = MTLPrimitiveTypeTriangle;
 	bool fan = false;
 	bool triangles = true;
-	if (!dc.mesh_dispatch) switch (dc.mode) {
+	if (geometry) {
+		// The mesh shader's output type decides what is rasterized, not the draw mode.
+		triangles = p.geometry.outputType == GL_TRIANGLE_STRIP;
+	} else if (!dc.mesh_dispatch) switch (dc.mode) {
 		case GL_POINTS:         prim = MTLPrimitiveTypePoint; triangles = false; break;
 		case GL_LINES:          prim = MTLPrimitiveTypeLine; triangles = false; break;
 		case GL_LINE_STRIP:     prim = MTLPrimitiveTypeLineStrip; triangles = false; break;
@@ -2148,7 +2152,7 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 	const bool primitiveRestart = capOn(GL_PRIMITIVE_RESTART);
 	bool elementBufferPreparedForCPURead = false;
 	const bool requiresCPUIndexConversion = dc.indexed &&
-		(dc.indexType == GL_UNSIGNED_BYTE || primitiveRestart || fan);
+		(geometry || dc.indexType == GL_UNSIGNED_BYTE || primitiveRestart || fan);
 	if (requiresCPUIndexConversion) {
 		auto earlyVaoIt = ctx.vao_objects.find(ctx.current_vao);
 		if (earlyVaoIt != ctx.vao_objects.end()) {
@@ -2421,7 +2425,7 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 
 	// Traditional vertex buffers are absent for EXT mesh programs; task/object and
 	// mesh inputs are bound in their dedicated Metal namespaces below.
-	if (!dc.mesh_dispatch) for (const ActiveAttrib &aa : attribs) {
+	if (!dc.mesh_dispatch && !geometry) for (const ActiveAttrib &aa : attribs) {
 		if (aa.constant) {
 			uint8_t value[16]; // glVertexAttrib*: the attribute's current value
 			genericAttribValue((GLuint)aa.pa->gl_index, aa.pa->is_integer, value);
@@ -2930,6 +2934,152 @@ void executeDraw(const DrawCall &dc, const char *caller) {
 			ctx.default_stencil_has_contents = true;
 		}
 	};
+
+	if (geometry) {
+		const GeometryShaderInfo &gi = p.geometry;
+		uint64_t meshThreads = 0;
+		if (!meshWorkgroupSizeWithinDeviceLimits(p.mesh_workgroup_size, ctx.device.maxThreadsPerThreadgroup,
+			gl4metalMaxMeshWorkgroupInvocations(), meshThreads)) {
+			gl4metalSetError(GL_INVALID_OPERATION);
+			GL4METAL_LOG("%s: geometry emulation workgroup exceeds Metal device limits", caller);
+			return;
+		}
+
+		// Element buffer checks, then expand the draw into a flat list of input primitives.
+		__unsafe_unretained id<MTLBuffer> elementBuffer = nil;
+		NSUInteger indexSize = 0;
+		if (dc.indexed) {
+			indexSize = dc.indexType == GL_UNSIGNED_INT ? 4 : (dc.indexType == GL_UNSIGNED_SHORT ? 2 :
+				(dc.indexType == GL_UNSIGNED_BYTE ? 1 : 0));
+			const NSUInteger length = logicalLengthForElementArray(vao);
+			if (!indexSize || vao.element_array_buffer_id == 0 || !metalBufferForElementArray(vao, elementBuffer) ||
+				dc.indexOffset < 0 || (NSUInteger)dc.indexOffset > length || ((NSUInteger)dc.indexOffset % indexSize) != 0 ||
+				(NSUInteger)dc.count > (length - (NSUInteger)dc.indexOffset) / indexSize ||
+				(!vao.retains_deleted_element_buffer && !elementBufferPreparedForCPURead &&
+				 ctx.buffer_may_be_gpu_written.count(vao.element_array_buffer_id))) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: unusable element array buffer for a geometry draw", caller);
+				return;
+			}
+		}
+		const VertexIndexRange range = vertexIndexRangeForDraw(dc, elementBuffer, indexSize, true);
+		if (!validateVertexFetchRanges(dc, caller, attribs, elementBuffer, indexSize, &range)) return;
+
+		const bool plainList = dc.mode == GL_POINTS || dc.mode == GL_LINES || dc.mode == GL_TRIANGLES ||
+			dc.mode == GL_LINES_ADJACENCY || dc.mode == GL_TRIANGLES_ADJACENCY;
+		const bool needsIndexList = dc.indexed || !plainList;
+		std::vector<uint32_t> primitives;
+		uint64_t vertexTotal = (uint64_t)dc.count;
+		try {
+			std::vector<uint32_t> source;
+			bool matches = true;
+			if (needsIndexList) {
+				source.resize((size_t)dc.count);
+				const uint8_t *raw = dc.indexed ? (const uint8_t *)elementBuffer.contents + dc.indexOffset : nullptr;
+				for (size_t i = 0; i < source.size(); ++i)
+					source[i] = !dc.indexed ? (uint32_t)(dc.first + (int64_t)i)
+						: indexSize == 4 ? ((const uint32_t *)raw)[i] : indexSize == 2 ? ((const uint16_t *)raw)[i] : raw[i];
+				const uint32_t restartMask = indexSize == 1 ? 0xFFu : (indexSize == 2 ? 0xFFFFu : 0xFFFFFFFFu);
+				matches = assembleGeometryPrimitives(dc.mode, gi.inputType, source.data(), source.size(),
+					dc.indexed && primitiveRestart, ctx.primitive_restart_index & restartMask,
+					dc.indexed ? dc.baseVertex : 0, primitives);
+				vertexTotal = primitives.size();
+			} else {
+				// Let the assembler apply its mode/input compatibility rule on an empty list.
+				matches = assembleGeometryPrimitives(dc.mode, gi.inputType, nullptr, 0, false, 0, 0, primitives);
+			}
+			if (!matches) {
+				gl4metalSetError(GL_INVALID_OPERATION);
+				GL4METAL_LOG("%s: draw mode 0x%X cannot feed geometry input type 0x%X", caller, dc.mode, gi.inputType);
+				return;
+			}
+		} catch (const std::bad_alloc &) {
+			gl4metalSetError(GL_OUT_OF_MEMORY);
+			return;
+		}
+		const uint64_t items = vertexTotal / gi.inputVertices * gi.invocations;
+		if (items == 0) return;
+		if (items > UINT32_MAX) { gl4metalSetError(GL_OUT_OF_MEMORY); return; }
+
+		__strong id<MTLBuffer> indexList = nil;
+		NSUInteger indexListOffset = 0;
+		if (needsIndexList && !createTemporaryIndexBuffer(primitives, caller, indexList, indexListOffset)) return;
+
+		GeometryDrawParams params = {};
+		params.flags = (needsIndexList ? 1u : 0u) | (ctx.pass_flipped ? 2u : 0u);
+		params.firstVertex = needsIndexList ? 0u : (uint32_t)dc.first;
+		for (const ActiveAttrib &aa : attribs) {
+			const size_t i = (size_t)(aa.pa - p.attribs.data());
+			const NSUInteger bufferSlot = GS_ATTRIB_SLOT + i;
+			GeometryDrawParams::Attrib &out = params.attribs[i];
+			if (aa.constant) {
+				uint8_t value[16];
+				genericAttribValue((GLuint)aa.pa->gl_index, aa.pa->is_integer, value);
+				[enc setMeshBytes:value length:sizeof(value) atIndex:bufferSlot];
+				out.format = GS_FORMAT(!aa.pa->is_integer ? GSAttribFloat :
+					(aa.pa->is_unsigned ? GSAttribUInt : GSAttribInt), 4, false, false);
+				continue;
+			}
+			const VertexAttrib &va = vao.attribs[aa.pa->gl_index];
+			uint32_t type;
+			switch (va.type) {
+				case GL_FLOAT: type = GSAttribFloat; break;
+				case GL_HALF_FLOAT: type = GSAttribHalf; break;
+				case GL_BYTE: type = GSAttribByte; break;
+				case GL_UNSIGNED_BYTE: type = GSAttribUByte; break;
+				case GL_SHORT: type = GSAttribShort; break;
+				case GL_UNSIGNED_SHORT: type = GSAttribUShort; break;
+				case GL_INT: type = GSAttribInt; break;
+				case GL_UNSIGNED_INT: type = GSAttribUInt; break;
+				case GL_INT_2_10_10_10_REV: type = GSAttribInt2101010; break;
+				case GL_UNSIGNED_INT_2_10_10_10_REV: type = GSAttribUInt2101010; break;
+				default:
+					GL4METAL_LOG("%s: unsupported attribute type 0x%X in a geometry draw", caller, va.type);
+					return;
+			}
+			const bool bgra = va.size == GL_BGRA;
+			const uint32_t components = bgra ? 4u : (uint32_t)va.size;
+			// A signedness-converted stream holds one 32-bit word per component.
+			if (aa.source_buffer == 0 && aa.pa->is_integer && aa.elementBytes == components * 4u &&
+				type != GSAttribInt && type != GSAttribUInt)
+				type = aa.pa->is_unsigned ? GSAttribUInt : GSAttribInt;
+			[enc setMeshBuffer:aa.buffer offset:aa.offset & ~(NSUInteger)3 atIndex:bufferSlot];
+			out.offset = (uint32_t)(aa.offset & 3);
+			out.stride = (uint32_t)aa.stride;
+			out.format = GS_FORMAT(type, components, va.normalized, bgra);
+			out.divisor = aa.divisor;
+		}
+		if (indexList) [enc setMeshBuffer:indexList offset:indexListOffset atIndex:GS_INDEX_SLOT];
+		else {
+			const uint32_t unused = 0;
+			[enc setMeshBytes:&unused length:sizeof(unused) atIndex:GS_INDEX_SLOT];
+		}
+
+		markActiveDrawBuffers(range, 0, 0, 0, false);
+
+		// Rows are instances. Rasterization follows threadgroup order (x, then y), so
+		// splitting along x is only valid with a single row per draw call.
+		const uint64_t maxGroups = std::max<uint64_t>(1, gl4metalMaxMeshThreadgroupsPerGrid());
+		const uint64_t perGroup = gi.itemsPerGroup;
+		const uint64_t groups = (items + perGroup - 1) / perGroup;
+		const uint64_t instances = (uint64_t)dc.instances;
+		const uint64_t rowsPerDraw = groups <= maxGroups ? std::min<uint64_t>(instances, maxGroups / groups) : 1;
+		const MTLSize groupSize = MTLSizeMake(p.mesh_workgroup_size[0], p.mesh_workgroup_size[1], p.mesh_workgroup_size[2]);
+		for (uint64_t instance = 0; instance < instances; instance += rowsPerDraw) {
+			const uint64_t rows = std::min(rowsPerDraw, instances - instance);
+			for (uint64_t group = 0; group < groups; group += maxGroups) {
+				const uint64_t columns = std::min(maxGroups, groups - group);
+				params.firstItem = (uint32_t)(group * perGroup);
+				params.itemCount = (uint32_t)items;
+				params.instanceFirst = (uint32_t)instance;
+				[enc setMeshBytes:&params length:sizeof(params) atIndex:GS_PARAMS_SLOT];
+				[enc drawMeshThreadgroups:MTLSizeMake(columns, rows, 1)
+					threadsPerObjectThreadgroup:MTLSizeMake(0, 0, 0) threadsPerMeshThreadgroup:groupSize];
+			}
+		}
+		markDefaultFramebufferAttachmentsWritten();
+		return;
+	}
 
 	// Metal mesh shaders are submitted on the same graphics command encoder as
 	// classic raster draws. Metal 4 compute/transfer work is ordered against this

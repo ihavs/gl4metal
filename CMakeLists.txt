@@ -60,6 +60,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
     gl4metal/vertexarray.mm
 
     gl4metal/shadertranslator.mm
+    gl4metal/geometry.cpp
 
     gl4metal/extensions/ARB/GL_ARB_clear_texture.mm
     gl4metal/extensions/ARB/GL_ARB_compute_shader.mm

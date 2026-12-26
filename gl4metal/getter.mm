@@ -410,10 +410,12 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			// Fragment slot 15 is reserved for gl_FragCoord and slot 29 for SSBO runtime-array lengths.
 			*data = 28;
 			break;
-		case GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS:
 		case GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS:
 		case GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS:
-			*data = 0; // GL4Metal does not expose geometry or tessellation stages.
+			*data = 0; // GL4Metal does not expose tessellation stages.
+			break;
+		case GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS:
+			*data = gl4metalSupportsMeshShaders() ? 11 : 0;
 			break;
 		case GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS:
 			*data = gl4metalSupportsComputeShaders() ? 16 : 0;
@@ -455,7 +457,28 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			*data = 26;
 			break;
 		case GL_MAX_GEOMETRY_UNIFORM_BLOCKS:
-			*data = 0;
+			*data = gl4metalSupportsMeshShaders() ? 11 : 0;
+			break;
+		case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS:
+			*data = gl4metalSupportsMeshShaders() ? GL4METAL_MAX_VERTEX_TEXTURE_UNITS : 0;
+			break;
+		case GL_MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS:
+			*data = gl4metalSupportsMeshShaders() ? 1024 : 0;
+			break;
+		case GL_MAX_GEOMETRY_OUTPUT_COMPONENTS:
+			*data = gl4metalSupportsMeshShaders() ? 60 : 0;
+			break;
+		case GL_MAX_GEOMETRY_INPUT_COMPONENTS:
+			*data = gl4metalSupportsMeshShaders() ? 60 : 0;
+			break;
+		case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS:
+			*data = gl4metalSupportsMeshShaders() ? 4096 : 0;
+			break;
+		case GL_MAX_GEOMETRY_OUTPUT_VERTICES:
+			*data = gl4metalSupportsMeshShaders() ? 256 : 0;
+			break;
+		case GL_MAX_GEOMETRY_SHADER_INVOCATIONS:
+			*data = gl4metalSupportsMeshShaders() ? 32 : 0;
 			break;
 
 		// Current state.

@@ -8,7 +8,7 @@ The library translates GLSL shader source to SPIR-V with glslang, converts SPIR-
 
 - exports OpenGL 3.3 Core Profile
 - Custom `glMakeCurrent(void *metalLayerPtr)` and `glSwapBuffers()` entry points
-- Shader objects and linked programs, including vertex, fragment, and compute stages
+- Shader objects and linked programs, including vertex, geometry (emulated with mesh shaders, Apple7 or newer), fragment, and compute stages
 - Buffers, textures, samplers, framebuffers, renderbuffers, and vertex arrays
 - Uniforms, uniform and shader storage buffer bindings, queries, sync objects, and transform feedback
 - GL draw APIs, multisample rendering, blending, depth/stencil state, and render-pass management
@@ -188,6 +188,10 @@ Debug logging in the source is compiled behind `GL4METAL_DEBUG`; set it to `1` i
 - Host applications need custom integration for loading the `.dylib` and binding a `CAMetalLayer`.
 - `glSwapInterval()` is currently not implemented by a Metal-specific present path.
 - Debug trace and compatibility behavior are active areas of development.
+
+## Geometry shader emulation
+
+Metal has no geometry stage, so `geometry.cpp` rewrites a vertex + geometry pair into one mesh shader. Not supported: `gl_Layer`, `gl_ViewportIndex`, clip/cull distances, multiple streams, transform feedback, struct or double varyings, matrix or array vertex attributes, more than 256 `max_vertices`, and indirect geometry draws with a GPU-written element buffer. User uniform and storage blocks in the mesh stage are limited to Metal buffer slots 0...10.
 
 ## License
 
